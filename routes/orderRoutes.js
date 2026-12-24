@@ -1093,4 +1093,88 @@ router.post('/:id/regenerate-invoice', verifyToken, async (req, res) => {
     }
 });
 
+// POST: Request return or replacement for an order
+router.post('/:id/return', verifyToken, async (req, res) => {
+    try {
+        const { type = 'Return', reason } = req.body;
+        if (!reason || !String(reason).trim()) {
+            return res.status(400).json({ message: 'Reason is required' });
+        }
+
+        const order = await getOrderByIdOrOrderId(req.params.id);
+        if (!order) return res.status(404).json({ message: 'Order not found' });
+
+        if (order.userId.toString() !== req.user.id && !['admin', 'employee'].includes(req.user.role)) {
+            return res.status(403).json({ message: 'Access denied' });
+        }
+
+        if (order.returnRequest?.status === 'Pending') {
+            return res.status(400).json({ message: 'A return/replacement request is already pending for this order' });
+        }
+
+        const requestType = type === 'Replacement' ? 'Replacement' : 'Return';
+        order.returnRequest = {
+            type: requestType,
+            reason: String(reason).trim(),
+            status: 'Pending',
+            requestedAt: new Date()
+        };
+        order.trackingHistory.push({
+            status: `${requestType} Requested`,
+            location: 'Customer App',
+            message: `${requestType} requested: ${String(reason).trim()}`,
+            timestamp: new Date()
+        });
+        await order.save();
+
+        res.json({ message: `${requestType} request submitted`, order });
+    } catch (err) {
+        console.error('[Order Return] Error:', err);
+        res.status(500).json({ message: 'Error submitting return request', error: err.message });
+    }
+});
+
+// GET: Download order invoice PDF (supports ?token= for Linking.openURL or Bearer header)
+router.get('/:id/invoice', async (req, res) => {
+    try {
+        const jwt = require('jsonwebtoken');
+        const { generateInvoicePDF } = require('../utils/invoicePDFGenerator');
+
+        const authHeader = req.headers.authorization || '';
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : req.query.token;
+        if (!token) {
+            return res.status(401).json({ message: 'Authentication token required' });
+        }
+
+        let decoded;
+        try {
+            decoded = jwt.verify(token, process.env.JWT_SECRET);
+        } catch {
+            return res.status(401).json({ message: 'Invalid or expired token' });
+        }
+
+        const order = await getOrderByIdOrOrderId(req.params.id);
+        if (!order) return res.status(404).json({ message: 'Order not found' });
+
+        if (order.userId.toString() !== decoded.id && !['admin', 'employee', 'engineer'].includes(decoded.role)) {
+            return res.status(403).json({ message: 'Access denied' });
+        }
+
+        const invoice = await Invoice.findOne({ orderRefId: order._id })
+            .populate('bookingId')
+            .populate('userId', 'name phone email');
+        if (!invoice) {
+            return res.status(404).json({ message: 'Invoice not found for this order' });
+        }
+
+        const doc = await generateInvoicePDF(invoice);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename=invoice-${invoice.invoiceId}.pdf`);
+        doc.pipe(res);
+    } catch (err) {
+        console.error('[Order Invoice] Error:', err);
+        res.status(500).json({ message: 'Failed to load invoice', error: err.message });
+    }
+});
+
 module.exports = router;

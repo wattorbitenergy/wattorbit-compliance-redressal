@@ -170,6 +170,158 @@ router.get('/:id', async (req, res) => {
     }
 });
 
+// POST: Preview material details from an e-commerce product URL
+router.post('/preview-from-url', verifyToken, canManageInventory, async (req, res) => {
+    try {
+        const { url } = req.body;
+        if (!url || typeof url !== 'string') {
+            return res.status(400).json({ message: 'A valid product URL is required' });
+        }
+
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(url.trim());
+            if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+                return res.status(400).json({ message: 'URL must start with http:// or https://' });
+            }
+        } catch {
+            return res.status(400).json({ message: 'Invalid URL format' });
+        }
+
+        const axios = require('axios');
+        const response = await axios.get(parsedUrl.toString(), {
+            timeout: 10000,
+            maxRedirects: 5,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9'
+            }
+        });
+
+        const html = typeof response.data === 'string' ? response.data : '';
+        if (!html) {
+            return res.status(422).json({ message: 'Could not read HTML content from the provided URL' });
+        }
+
+        const decodeEntities = (str = '') =>
+            String(str)
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .replace(/&#x27;/g, "'")
+                .replace(/&nbsp;/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+
+        const getMeta = (attr, val) => {
+            const re = new RegExp(`<meta[^>]+${attr}=["']${val}["'][^>]+content=["']([^"']+)["']`, 'i');
+            const reRev = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+${attr}=["']${val}["']`, 'i');
+            const m = html.match(re) || html.match(reRev);
+            return m ? decodeEntities(m[1]) : '';
+        };
+
+        let name = '';
+        let make = '';
+        let description = '';
+        let price = 0;
+        let images = [];
+
+        // 1. Try JSON-LD Product schema
+        const ldMatches = html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
+        for (const block of ldMatches) {
+            try {
+                const rawJson = block.replace(/<script[^>]*>|<\/script>/gi, '').trim();
+                const parsed = JSON.parse(rawJson);
+                const items = Array.isArray(parsed) ? parsed : (parsed['@graph'] ? parsed['@graph'] : [parsed]);
+                for (const item of items) {
+                    if (item && (item['@type'] === 'Product' || (Array.isArray(item['@type']) && item['@type'].includes('Product')))) {
+                        if (!name && item.name) name = decodeEntities(item.name);
+                        if (!description && item.description) description = decodeEntities(item.description);
+                        if (!make && item.brand) {
+                            make = decodeEntities(typeof item.brand === 'string' ? item.brand : (item.brand.name || ''));
+                        }
+                        if (item.image) {
+                            const imgs = Array.isArray(item.image) ? item.image : [item.image];
+                            imgs.forEach(img => {
+                                const imgUrl = typeof img === 'string' ? img : img?.url;
+                                if (imgUrl && !images.includes(imgUrl)) images.push(imgUrl);
+                            });
+                        }
+                        const offers = Array.isArray(item.offers) ? item.offers[0] : item.offers;
+                        if (!price && offers) {
+                            const rawPrice = offers.price || offers.lowPrice || offers.highPrice;
+                            if (rawPrice) price = parseFloat(String(rawPrice).replace(/[^0-9.]/g, '')) || 0;
+                        }
+                    }
+                }
+            } catch {
+                // Ignore malformed JSON-LD blocks
+            }
+        }
+
+        // 2. Fallback to OpenGraph / Meta tags / Title
+        if (!name) name = getMeta('property', 'og:title') || getMeta('name', 'twitter:title');
+        if (!name) {
+            const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            if (titleMatch) name = decodeEntities(titleMatch[1]);
+        }
+        if (!description) {
+            description = getMeta('property', 'og:description') || getMeta('name', 'description') || getMeta('name', 'twitter:description');
+        }
+        const ogImage = getMeta('property', 'og:image') || getMeta('name', 'twitter:image');
+        if (ogImage && !images.includes(ogImage)) {
+            images.unshift(ogImage);
+        }
+        if (!price) {
+            const metaPrice = getMeta('property', 'product:price:amount') || getMeta('property', 'og:price:amount');
+            if (metaPrice) price = parseFloat(metaPrice.replace(/[^0-9.]/g, '')) || 0;
+        }
+        if (!make) {
+            make = getMeta('property', 'product:brand') || parsedUrl.hostname.replace(/^www\./, '').split('.')[0];
+        }
+
+        // Check for existing duplicate by sourceUrl or name
+        const duplicateQuery = [{ sourceUrl: parsedUrl.toString() }];
+        if (name) {
+            duplicateQuery.push({ name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
+        }
+        const existing = await Material.findOne({ $or: duplicateQuery }).select('_id name materialCode').lean();
+
+        // Suggest GST rate based on common electrical/appliance keywords
+        const textForTax = `${name} ${description}`.toLowerCase();
+        let suggestedTaxRate = 18;
+        if (/\b(air conditioner|ac|stabilizer|refrigerator|washing machine|dishwasher)\b/.test(textForTax)) {
+            suggestedTaxRate = 28;
+        } else if (/\b(solar|photovoltaic|led bulb)\b/.test(textForTax)) {
+            suggestedTaxRate = 12;
+        }
+
+        res.json({
+            name: name || '',
+            make: make || '',
+            description: description || name || '',
+            mrp: price || '',
+            sellingPrice: price || '',
+            purchasePrice: price ? Math.round(price * 0.8) : '',
+            suggestedTaxRate,
+            images: images.slice(0, 5),
+            sourceUrl: parsedUrl.toString(),
+            duplicateWarning: existing ? `Similar material already exists: "${existing.name}" (${existing.materialCode || existing._id})` : null
+        });
+    } catch (err) {
+        const status = err.response?.status;
+        res.status(422).json({
+            message: status
+                ? `E-commerce portal returned HTTP ${status}. You can still enter the details manually.`
+                : `Failed to fetch product preview: ${err.message}`,
+            error: err.message
+        });
+    }
+});
+
 // POST: Create material (Admin/Employee only)
 router.post('/', verifyToken, canManageInventory, async (req, res) => {
     try {

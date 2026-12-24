@@ -95,7 +95,13 @@ const orderSchema = new mongoose.Schema({
         location: String,
         message: String,
         timestamp: { type: Date, default: Date.now }
-    }]
+    }],
+    returnRequest: {
+        type: { type: String, enum: ['Return', 'Replacement'] },
+        reason: String,
+        status: { type: String, enum: ['Pending', 'Approved', 'Rejected', 'Completed'], default: 'Pending' },
+        requestedAt: Date
+    }
 }, { timestamps: true });
 
 // Auto-generate Order ID
