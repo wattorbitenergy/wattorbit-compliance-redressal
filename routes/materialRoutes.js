@@ -188,6 +188,36 @@ router.post('/preview-from-url', verifyToken, canManageInventory, async (req, re
             return res.status(400).json({ message: 'Invalid URL format' });
         }
 
+        // SSRF protection: block localhost & private/link-local IP ranges
+        const isPrivateIp = (ip) => {
+            if (!ip) return true;
+            if (ip === '::1' || ip === '0.0.0.0' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+            const parts = ip.split('.').map(Number);
+            if (parts.length !== 4 || parts.some(isNaN)) return false;
+            const [a, b] = parts;
+            return (
+                a === 127 ||
+                a === 10 ||
+                a === 0 ||
+                (a === 169 && b === 254) ||
+                (a === 172 && b >= 16 && b <= 31) ||
+                (a === 192 && b === 168)
+            );
+        };
+        const hostname = parsedUrl.hostname.toLowerCase();
+        if (hostname === 'localhost' || hostname.endsWith('.local') || isPrivateIp(hostname)) {
+            return res.status(400).json({ message: 'Private or local network URLs are not allowed' });
+        }
+        try {
+            const dns = require('dns').promises;
+            const resolved = await dns.lookup(hostname);
+            if (isPrivateIp(resolved.address)) {
+                return res.status(400).json({ message: 'URL resolves to a private or restricted IP address' });
+            }
+        } catch {
+            return res.status(400).json({ message: 'Could not resolve hostname' });
+        }
+
         const axios = require('axios');
         const response = await axios.get(parsedUrl.toString(), {
             timeout: 10000,
