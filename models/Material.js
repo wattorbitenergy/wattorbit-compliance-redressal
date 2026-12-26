@@ -156,6 +156,23 @@ const materialSchema = new mongoose.Schema({
     availableCities: {
         type: [String],
         default: ['All']
+    },
+    // Installation & Delivery Charges
+    installationRequested: {
+        type: Boolean,
+        default: false,
+        comment: "Whether installation service is applicable/requested for this material"
+    },
+    hasDeliveryCharge: {
+        type: Boolean,
+        default: false,
+        comment: "Whether delivery charge is applicable and included in taxable value"
+    },
+    deliveryCharge: {
+        type: Number,
+        default: 0,
+        min: 0,
+        comment: "Delivery charge (net, before GST) included in item price"
     }
 }, { timestamps: true });
 

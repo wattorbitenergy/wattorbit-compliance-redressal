@@ -232,15 +232,16 @@ router.post('/config', verifyToken, async (req, res) => {
 
 /* =================================================================
    POST: UPLOAD NEW IMAGE (ADMIN ONLY)
-   Accepts single image up to 100KB, saved to public/images
+   Uploads image to Cloudinary (no 100KB ceiling)
    ================================================================= */
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { uploadToCloudinary } = require('../utils/cloudinaryHelper');
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
-        const dest = path.join(__dirname, '../public/images');
+        const dest = path.join(__dirname, '../uploads/admin');
         if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
         cb(null, dest);
     },
@@ -250,7 +251,6 @@ const storage = multer.diskStorage({
 });
 const upload = multer({
     storage,
-    limits: { fileSize: 100 * 1024 }, // 100KB limit
     fileFilter: (req, file, cb) => {
         if (file.mimetype.startsWith('image/')) cb(null, true);
         else cb(new Error('Only image files are allowed!'));
@@ -261,9 +261,8 @@ router.post('/upload-image', verifyToken, (req, res) => {
     const allowedRoles = ['admin', 'employee'];
     if (!allowedRoles.includes(req.user.role)) return res.status(403).json({ message: 'Administrative access required' });
 
-    upload.single('image')(req, res, function (err) {
+    upload.single('image')(req, res, async function (err) {
         if (err instanceof multer.MulterError) {
-            if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ message: 'File too large. Max size is 100KB.' });
             return res.status(500).json({ message: err.message });
         } else if (err) {
             return res.status(400).json({ message: err.message });
@@ -271,11 +270,22 @@ router.post('/upload-image', verifyToken, (req, res) => {
 
         if (!req.file) return res.status(400).json({ message: 'Please upload a file' });
 
-        res.json({
-            message: 'Image uploaded successfully',
-            name: req.file.filename,
-            url: `/images/${req.file.filename}`
-        });
+        try {
+            const cloudinaryResult = await uploadToCloudinary(req.file.path, 'wattorbit/admin');
+            if (fs.existsSync(req.file.path)) {
+                fs.unlinkSync(req.file.path);
+            }
+            res.json({
+                message: 'Image uploaded to Cloudinary successfully',
+                name: req.file.filename,
+                url: cloudinaryResult.url
+            });
+        } catch (uploadErr) {
+            if (fs.existsSync(req.file.path)) {
+                fs.unlinkSync(req.file.path);
+            }
+            res.status(500).json({ message: 'Error uploading image to Cloudinary', error: uploadErr.message });
+        }
     });
 });
 
