@@ -1,7 +1,7 @@
 const axios = require('axios');
 
 const DELHIVERY_API_URL = process.env.DELHIVERY_API_URL || 'https://track.delhivery.com';
-const DELHIVERY_API_TOKEN = process.env.DELHIVERY_API_TOKEN || '';
+const DELHIVERY_API_TOKEN = process.env.DELHIVERY_API_TOKEN || process.env.DELHIVERY_API_KEY || '';
 
 /**
  * Creates a shipment on Delhivery
