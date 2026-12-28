@@ -114,8 +114,91 @@ async function cancelShipment(awbNumber) {
     }
 }
 
+/**
+ * Fetches shipping label / packing slip for an AWB number
+ */
+async function getPackingSlip(awbNumber) {
+    if (!DELHIVERY_API_TOKEN) {
+        throw new Error('Delhivery API token is not configured.');
+    }
+
+    try {
+        const response = await axios.get(`${DELHIVERY_API_URL}/api/p/packing_slip?wbns=${awbNumber}&pdf=true`, {
+            headers: {
+                'Authorization': `Token ${DELHIVERY_API_TOKEN}`
+            }
+        });
+        return response.data;
+    } catch (error) {
+        console.error('[Delhivery] Packing Slip Error:', error.response?.data || error.message);
+        throw new Error('Delhivery API error: ' + (error.response?.data?.error || error.message));
+    }
+}
+
+/**
+ * Checks pincode serviceability and COD availability
+ */
+async function checkServiceability(pincode) {
+    if (!DELHIVERY_API_TOKEN) {
+        throw new Error('Delhivery API token is not configured.');
+    }
+    try {
+        const response = await axios.get(`${DELHIVERY_API_URL}/c/api/pin-codes/json/?filter_codes=${pincode}`, {
+            headers: {
+                'Authorization': `Token ${DELHIVERY_API_TOKEN}`
+            }
+        });
+        const codes = response.data?.delivery_codes || [];
+        if (codes.length === 0) {
+            return { serviceable: false, cod: false, message: 'Pincode not serviceable' };
+        }
+        const postal = codes[0].postal_code || {};
+        return {
+            serviceable: true,
+            cod: postal.cod === 'Y',
+            prepaid: postal.pre_paid === 'Y',
+            city: postal.city,
+            state: postal.state_code,
+            remarks: postal.remarks || ''
+        };
+    } catch (error) {
+        console.error('[Delhivery] Serviceability Error:', error.response?.data || error.message);
+        throw new Error('Delhivery API error: ' + (error.response?.data?.error || error.message));
+    }
+}
+
+/**
+ * Schedules a pickup request on Delhivery
+ */
+async function requestPickup({ pickupLocation, pickupDate, pickupTime = '14:00:00', expectedPackageCount = 1 }) {
+    if (!DELHIVERY_API_TOKEN) {
+        throw new Error('Delhivery API token is not configured.');
+    }
+    const dateStr = pickupDate || new Date().toISOString().split('T')[0];
+    try {
+        const response = await axios.post(`${DELHIVERY_API_URL}/fm/request/new/`, {
+            pickup_location: pickupLocation,
+            pickup_date: dateStr,
+            pickup_time: pickupTime,
+            expected_package_count: expectedPackageCount
+        }, {
+            headers: {
+                'Authorization': `Token ${DELHIVERY_API_TOKEN}`,
+                'Content-Type': 'application/json'
+            }
+        });
+        return response.data;
+    } catch (error) {
+        console.error('[Delhivery] Pickup Request Error:', error.response?.data || error.message);
+        throw new Error('Delhivery Pickup API error: ' + (error.response?.data?.error || error.message));
+    }
+}
+
 module.exports = {
     createShipment,
     trackShipment,
-    cancelShipment
+    cancelShipment,
+    getPackingSlip,
+    checkServiceability,
+    requestPickup
 };

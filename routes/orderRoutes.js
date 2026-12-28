@@ -18,7 +18,7 @@ const { convertNumberToWords } = require('../utils/numberToWords');
 const { generateInvoicePDF } = require('../utils/invoicePDFGenerator');
 const { verifyAndEnrichInvoiceCompliance } = require('../utils/complianceEngine');
 const { uploadToCloudinary } = require('../utils/cloudinaryHelper');
-const { createShipment, trackShipment, cancelShipment } = require('../services/delhiveryService');
+const { createShipment, trackShipment, cancelShipment, getPackingSlip, checkServiceability, requestPickup } = require('../services/delhiveryService');
 const LogisticsConfig = require('../models/LogisticsConfig');
 
 const fs = require('fs');
@@ -131,6 +131,7 @@ router.post('/create', verifyToken, async (req, res) => {
                 notes,
                 paymentMethod,
                 codCharge,
+                gstDetails: req.body.gstDetails || { isGstInvoice: false },
                 razorpayOrderId: rzpOrder.id,
                 paymentStatus: 'Pending'
             });
@@ -155,6 +156,7 @@ router.post('/create', verifyToken, async (req, res) => {
                 notes,
                 paymentMethod,
                 codCharge,
+                gstDetails: req.body.gstDetails || { isGstInvoice: false },
                 paymentStatus: 'Pending', // pending until delivered
                 status: 'Confirmed'
             });
@@ -459,6 +461,9 @@ router.post('/:id/assign-delivery', verifyToken, async (req, res) => {
             if (config && config.value) {
                 try { warehouseDetails = JSON.parse(config.value); } catch(e){}
             }
+            if (req.body.pickupLocationName && req.body.pickupLocationName.trim()) {
+                warehouseDetails.name = req.body.pickupLocationName.trim();
+            }
 
             const itemDesc = order.items.map(i => i.name).join(', ');
             const totalQty = order.items.reduce((sum, i) => sum + i.quantity, 0);
@@ -498,6 +503,14 @@ router.post('/:id/assign-delivery', verifyToken, async (req, res) => {
                         timestamp: new Date()
                     });
                     await order.save();
+
+                    // Auto-schedule pickup request on Delhivery (non-blocking)
+                    if (warehouseDetails.name) {
+                        requestPickup({
+                            pickupLocation: warehouseDetails.name,
+                            expectedPackageCount: 1
+                        }).catch(e => console.warn('[Delhivery Auto-Pickup] Warning:', e.message));
+                    }
 
                     // Notify customer
                     sendOrderLifecycleNotification(order, 'ORDER_DISPATCHED', {
@@ -570,10 +583,26 @@ router.get('/:id/track', verifyToken, async (req, res) => {
         if (order.deliveryType === 'delhivery' && order.awbNumber) {
             try {
                 const liveData = await trackShipment(order.awbNumber);
-                return res.json({ trackingHistory: order.trackingHistory, liveData });
+                const shipment = liveData?.ShipmentData?.[0]?.Shipment;
+                const scanStatus = (shipment?.Status?.Status || '').toLowerCase();
+                let syncedStatus = order.status;
+                if (scanStatus.includes('delivered')) {
+                    syncedStatus = 'Delivered';
+                } else if (scanStatus.includes('out for delivery') || scanStatus.includes('dispatched')) {
+                    syncedStatus = 'Out for Delivery';
+                } else if (scanStatus.includes('in transit') || scanStatus.includes('manifested') || scanStatus.includes('picked')) {
+                    syncedStatus = 'Dispatched';
+                } else if (scanStatus.includes('rto') || scanStatus.includes('returned')) {
+                    syncedStatus = 'Returned';
+                }
+                if (syncedStatus !== order.status) {
+                    order.status = syncedStatus;
+                    await order.save();
+                }
+                return res.json({ status: order.status, trackingHistory: order.trackingHistory, liveData });
             } catch (e) {
                 // Return local history if API fails
-                return res.json({ trackingHistory: order.trackingHistory, error: 'Could not fetch live Delhivery tracking' });
+                return res.json({ status: order.status, trackingHistory: order.trackingHistory, error: 'Could not fetch live Delhivery tracking' });
             }
         }
 
@@ -1174,6 +1203,109 @@ router.get('/:id/invoice', async (req, res) => {
     } catch (err) {
         console.error('[Order Invoice] Error:', err);
         res.status(500).json({ message: 'Failed to load invoice', error: err.message });
+    }
+});
+
+// GET: Fetch Delhivery shipping label / packing slip
+router.get('/:id/delhivery-label', verifyToken, async (req, res) => {
+    try {
+        const order = await Order.findById(req.params.id);
+        if (!order) return res.status(404).json({ message: 'Order not found' });
+        if (!order.awbNumber) {
+            return res.status(400).json({ message: 'No AWB number found for this order' });
+        }
+
+        const data = await getPackingSlip(order.awbNumber);
+        const pkg = data?.packages?.[0] || {};
+        const labelUrl = pkg.pdf_download_link || data?.pdf_download_link || null;
+
+        res.json({
+            awb: order.awbNumber,
+            labelUrl,
+            data
+        });
+    } catch (err) {
+        console.error('[Delhivery Label] Error:', err);
+        res.status(500).json({ message: err.message || 'Failed to fetch Delhivery label' });
+    }
+});
+
+// GET: Check Delhivery pincode serviceability
+router.get('/serviceability/:pincode', async (req, res) => {
+    try {
+        const result = await checkServiceability(req.params.pincode);
+        res.json(result);
+    } catch (err) {
+        res.status(500).json({ serviceable: false, message: err.message });
+    }
+});
+
+// POST: Schedule Delhivery pickup request manually
+router.post('/:id/delhivery-pickup', verifyToken, async (req, res) => {
+    try {
+        const { pickupLocation, pickupDate, pickupTime, expectedPackageCount } = req.body;
+        if (!pickupLocation) {
+            return res.status(400).json({ message: 'pickupLocation is required' });
+        }
+        const data = await requestPickup({ pickupLocation, pickupDate, pickupTime, expectedPackageCount });
+        res.json({ message: 'Pickup scheduled on Delhivery', data });
+    } catch (err) {
+        res.status(500).json({ message: err.message || 'Failed to schedule pickup' });
+    }
+});
+
+// POST: Delhivery Webhook for automatic status sync
+router.post('/webhook/delhivery', async (req, res) => {
+    try {
+        const payload = req.body || {};
+        const shipment = payload.Shipment || payload;
+        const awb = shipment.AWB || shipment.waybill || payload.waybill;
+        const statusObj = shipment.Status || {};
+        const scanStatus = (statusObj.Status || shipment.status || '').toLowerCase();
+
+        if (!awb) {
+            return res.status(400).json({ message: 'AWB missing in webhook payload' });
+        }
+
+        const order = await Order.findOne({ awbNumber: awb }).populate('userId');
+        if (!order) {
+            return res.status(404).json({ message: 'Order not found for AWB' });
+        }
+
+        let newStatus = order.status;
+        if (scanStatus.includes('delivered')) {
+            newStatus = 'Delivered';
+        } else if (scanStatus.includes('out for delivery') || scanStatus.includes('dispatched')) {
+            newStatus = 'Out for Delivery';
+        } else if (scanStatus.includes('in transit') || scanStatus.includes('manifested') || scanStatus.includes('picked')) {
+            newStatus = 'Dispatched';
+        } else if (scanStatus.includes('rto') || scanStatus.includes('returned')) {
+            newStatus = 'Returned';
+        }
+
+        const location = statusObj.StatusLocation || shipment.location || 'In Transit';
+        const instructions = statusObj.Instructions || statusObj.Status || scanStatus || 'Tracking update';
+
+        order.trackingHistory.push({
+            status: statusObj.Status || 'Update',
+            location,
+            message: instructions,
+            timestamp: new Date()
+        });
+
+        if (newStatus !== order.status) {
+            order.status = newStatus;
+            sendOrderLifecycleNotification(order, `ORDER_${newStatus.toUpperCase().replace(/\s+/g, '_')}`, {
+                partner: 'Delhivery',
+                trackingId: awb
+            }).catch(e => console.error('[Delhivery Webhook Notification] Error:', e.message));
+        }
+
+        await order.save();
+        res.json({ success: true, orderId: order.orderId, status: order.status });
+    } catch (err) {
+        console.error('[Delhivery Webhook] Error:', err);
+        res.status(500).json({ message: 'Webhook processing failed' });
     }
 });
 

@@ -101,6 +101,12 @@ const orderSchema = new mongoose.Schema({
         reason: String,
         status: { type: String, enum: ['Pending', 'Approved', 'Rejected', 'Completed'], default: 'Pending' },
         requestedAt: Date
+    },
+    gstDetails: {
+        isGstInvoice: { type: Boolean, default: false },
+        companyName: { type: String, default: '' },
+        gstin: { type: String, default: '' },
+        billingAddress: { type: String, default: '' }
     }
 }, { timestamps: true });
 

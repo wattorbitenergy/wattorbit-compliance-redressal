@@ -34,6 +34,8 @@ const ORDER_STATUSES = {
     DISPATCHED: 'Dispatched',
     OUT_FOR_DELIVERY: 'Out for Delivery',
     DELIVERED: 'Delivered',
+    RETURN_REQUESTED: 'Return Requested',
+    RETURNED: 'Returned',
     CANCELLED: 'Cancelled'
 };
 
