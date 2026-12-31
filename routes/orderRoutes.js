@@ -1343,9 +1343,15 @@ router.get('/:id/invoice', async (req, res) => {
             return res.status(403).json({ message: 'Access denied' });
         }
 
-        const invoice = await Invoice.findOne({ orderRefId: order._id })
+        let invoice = await Invoice.findOne({ orderRefId: order._id })
             .populate('bookingId')
             .populate('userId', 'name phone email');
+        if (!invoice && order.status !== 'Cancelled') {
+            await ensureOrderInvoice(order);
+            invoice = await Invoice.findOne({ orderRefId: order._id })
+                .populate('bookingId')
+                .populate('userId', 'name phone email');
+        }
         if (!invoice) {
             return res.status(404).json({ message: 'Invoice not found for this order' });
         }
