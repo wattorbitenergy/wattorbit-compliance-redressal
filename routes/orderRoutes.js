@@ -196,6 +196,9 @@ router.post('/create', verifyToken, async (req, res) => {
                 });
             }
 
+            // Auto-generate invoice immediately on COD confirmation
+            await ensureOrderInvoice(order).catch(e => console.error('[COD Auto-Invoice] Error:', e.message));
+
             // Notifications
             await sendUserNotification(
                 order.userId,
@@ -297,6 +300,9 @@ router.post('/verify', verifyToken, async (req, res) => {
                 razorpayPaymentId: razorpay_payment_id
             }
         ).catch(e => console.error('[Order Ledger] Error:', e));
+
+        // Auto-generate invoice immediately on online payment verification
+        await ensureOrderInvoice(order).catch(e => console.error('[Verify Auto-Invoice] Error:', e.message));
 
         // 4. Notifications
         await sendUserNotification(
@@ -716,9 +722,10 @@ router.patch('/:id/status', verifyToken, async (req, res) => {
 
         await order.save();
 
-        // AUTO-GENERATE INVOICE when status changes to Delivered
+        // AUTO-GENERATE INVOICE when status changes to Delivered (if not already generated)
         if (status === 'Delivered' && !order.invoiceUrl) {
             try {
+                await ensureOrderInvoice(order);
                 // Populate order for invoice generation
                 const fullOrder = await Order.findById(order._id)
                     .populate('userId')
@@ -1121,6 +1128,153 @@ router.post('/:id/regenerate-invoice', verifyToken, async (req, res) => {
         res.status(500).json({ message: 'Error regenerating invoice', error: err.message });
     }
 });
+
+// Helper: Ensure an invoice exists for a confirmed/paid order
+async function ensureOrderInvoice(order) {
+    if (!order) return null;
+    const existingInvoice = await Invoice.findOne({ orderRefId: order._id });
+    if (existingInvoice) {
+        if (!order.invoiceUrl) {
+            order.invoiceUrl = existingInvoice.invoiceUrl || 'system';
+            await order.save();
+        }
+        return existingInvoice;
+    }
+
+    const fullOrder = await Order.findById(order._id)
+        .populate('userId')
+        .populate('addressId');
+    if (!fullOrder || !fullOrder.userId) return null;
+
+    const bankConfig = await Config.findOne({ key: 'bank_details' });
+    const biz = bankConfig?.value || {};
+    const sellerState = 'Uttar Pradesh';
+    const sellerStateCode = '09';
+    const buyerState = fullOrder.addressId?.state || '';
+    const isIntrastate = buyerState.toLowerCase().includes(sellerState.toLowerCase()) ||
+                         buyerState.toLowerCase().includes('u.p') ||
+                         buyerState.toLowerCase().includes('up');
+
+    const generatedInvoiceId = await generateInvoiceId();
+    const invoiceItems = [];
+    let totalTaxable = 0, totalCGST = 0, totalSGST = 0, totalIGST = 0;
+
+    if (fullOrder.items && fullOrder.items.length > 0) {
+        fullOrder.items.forEach(m => {
+            const taxableValue = m.sellingPrice * m.quantity;
+            const rate = m.sellingTaxRate || 0;
+            let cgst = 0, sgst = 0, igst = 0;
+            if (rate > 0) {
+                if (isIntrastate) {
+                    cgst = parseFloat((taxableValue * (rate / 2) / 100).toFixed(2));
+                    sgst = parseFloat((taxableValue * (rate / 2) / 100).toFixed(2));
+                } else {
+                    igst = parseFloat((taxableValue * rate / 100).toFixed(2));
+                }
+            }
+            invoiceItems.push({
+                description: `${m.name} (${m.make})`,
+                hsnSac: '',
+                quantity: m.quantity,
+                unitPrice: m.sellingPrice,
+                taxableValue, taxRate: rate,
+                cgstRate: isIntrastate ? rate / 2 : 0, cgstAmount: cgst,
+                sgstRate: isIntrastate ? rate / 2 : 0, sgstAmount: sgst,
+                igstRate: isIntrastate ? 0 : rate, igstAmount: igst,
+                taxAmount: cgst + sgst + igst,
+                total: taxableValue + cgst + sgst + igst
+            });
+            totalTaxable += taxableValue;
+            totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
+        });
+    }
+
+    if (fullOrder.codCharge > 0) {
+        const preTaxCod = parseFloat((fullOrder.codCharge / 1.18).toFixed(2));
+        const codTax = fullOrder.codCharge - preTaxCod;
+        let cgst = 0, sgst = 0, igst = 0;
+        if (isIntrastate) { cgst = parseFloat((codTax / 2).toFixed(2)); sgst = parseFloat((codTax / 2).toFixed(2)); }
+        else { igst = parseFloat(codTax.toFixed(2)); }
+        invoiceItems.push({
+            description: 'COD Handling Charge', hsnSac: '999999', quantity: 1,
+            unitPrice: preTaxCod, taxableValue: preTaxCod, taxRate: 18,
+            cgstRate: isIntrastate ? 9 : 0, cgstAmount: cgst,
+            sgstRate: isIntrastate ? 9 : 0, sgstAmount: sgst,
+            igstRate: isIntrastate ? 0 : 18, igstAmount: igst,
+            taxAmount: cgst + sgst + igst, total: preTaxCod + cgst + sgst + igst
+        });
+        totalTaxable += preTaxCod; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
+    }
+
+    const grandTotal = parseFloat((totalTaxable + totalCGST + totalSGST + totalIGST).toFixed(2));
+    const amountWords = convertNumberToWords(grandTotal);
+    const addr = fullOrder.addressId;
+    const customerAddress = `${addr?.flatNo ? addr.flatNo + ', ' : ''}${addr?.building ? addr.building + ', ' : ''}${addr?.street || ''}, ${addr?.landmark ? addr.landmark + ', ' : ''}${addr?.city || ''}, ${addr?.state || ''} - ${addr?.pincode || ''}`;
+
+    let primarySeller = null;
+    if (fullOrder.items && fullOrder.items.length > 0 && fullOrder.items[0].materialId) {
+        try {
+            const firstMat = await Material.findById(fullOrder.items[0].materialId).populate('sellerId');
+            if (firstMat && firstMat.sellerId && firstMat.sellerId.sellerProfile?.gstin) {
+                primarySeller = firstMat.sellerId;
+            }
+        } catch (e) {
+            console.warn('[Auto-Invoice] Could not check seller attribution:', e.message);
+        }
+    }
+
+    const isMarketplace = Boolean(primarySeller);
+    const sellerProf = primarySeller?.sellerProfile || {};
+
+    const invoicePayload = {
+        invoiceId: generatedInvoiceId,
+        orderRefId: order._id,
+        userId: fullOrder.userId._id,
+        invoiceDate: fullOrder.createdAt || new Date(),
+        items: invoiceItems,
+        subtotal: parseFloat(totalTaxable.toFixed(2)),
+        taxAmount: parseFloat((totalCGST + totalSGST + totalIGST).toFixed(2)),
+        discount: 0,
+        totalAmount: grandTotal,
+        amountInWords: amountWords,
+        totalCGST: parseFloat(totalCGST.toFixed(2)),
+        totalSGST: parseFloat(totalSGST.toFixed(2)),
+        totalIGST: parseFloat(totalIGST.toFixed(2)),
+        placeOfSupply: buyerState,
+        stateCode: isIntrastate ? sellerStateCode : '',
+        paymentStatus: fullOrder.paymentStatus === 'Paid' ? 'Paid' : 'Unpaid',
+        paidAmount: fullOrder.paymentStatus === 'Paid' ? grandTotal : 0,
+        paymentReference: order.razorpayPaymentId || order.razorpayOrderId || fullOrder?.razorpayPaymentId || fullOrder?.razorpayOrderId || '',
+        invoiceType: isMarketplace ? 'marketplace_seller' : 'direct_product',
+        sellerId: primarySeller ? primarySeller._id : null,
+        businessName: isMarketplace ? (sellerProf.storeName || primarySeller.name) : (biz.accountHolderName || 'WATTORBIT ENERGY SOLUTIONS LLP'),
+        businessGST: isMarketplace ? sellerProf.gstin : (biz.gstNumber || '09AAFFW4253N1ZL'),
+        businessPAN: isMarketplace ? sellerProf.pan : (biz.panNumber || 'AAFFW4253N'),
+        businessAddress: isMarketplace ? (sellerProf.pickupAddress?.addressLine || 'Registered Seller Facility') : (biz.branchName || 'Shop No.3, INDAURABAG, BKT LUCKNOW - 226201'),
+        bankDetails: {
+            accountHolderName: isMarketplace ? (sellerProf.bankDetails?.beneficiaryName || sellerProf.storeName) : (biz.accountHolderName || 'WATTORBIT ENERGY SOLUTIONS LLP'),
+            accountNumber: isMarketplace ? sellerProf.bankDetails?.accountNumber : (biz.accountNumber || ''),
+            ifscCode: isMarketplace ? sellerProf.bankDetails?.ifscCode : (biz.ifscCode || ''),
+            bankName: isMarketplace ? sellerProf.bankDetails?.bankName : (biz.bankName || ''),
+            branchName: biz.branchName || '',
+            upiId: biz.upiId || ''
+        },
+        customerName: fullOrder.userId.name,
+        customerPhone: fullOrder.userId.phone,
+        customerEmail: fullOrder.userId.email,
+        customerAddress
+    };
+
+    const compliantInvoiceData = verifyAndEnrichInvoiceCompliance(invoicePayload, { isMarketplace });
+    const invoice = new Invoice(compliantInvoiceData);
+    await invoice.save();
+
+    order.invoiceUrl = 'system';
+    await order.save();
+
+    console.log(`[Auto-Invoice] Generated invoice ${generatedInvoiceId} for order ${order.orderId}`);
+    return invoice;
+}
 
 // POST: Request return or replacement for an order
 router.post('/:id/return', verifyToken, async (req, res) => {

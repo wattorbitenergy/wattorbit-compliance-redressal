@@ -100,7 +100,13 @@ const orderSchema = new mongoose.Schema({
         type: { type: String, enum: ['Return', 'Replacement'] },
         reason: String,
         status: { type: String, enum: ['Pending', 'Approved', 'Rejected', 'Completed'], default: 'Pending' },
-        requestedAt: Date
+        requestedAt: Date,
+        creditNote: {
+            creditNoteId: String,
+            issuedAt: Date,
+            amount: Number,
+            reason: String
+        }
     },
     gstDetails: {
         isGstInvoice: { type: Boolean, default: false },
