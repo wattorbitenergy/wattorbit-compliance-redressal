@@ -779,7 +779,24 @@ router.patch('/:id/status', verifyToken, async (req, res) => {
                     }
 
                     // COD charge line item
-                    if (fullOrder.codCharge > 0) {
+                    if (fullOrder.deliveryFee > 0) {
+        const preTaxDelivery = parseFloat((fullOrder.deliveryFee / 1.18).toFixed(2));
+        const deliveryTax = fullOrder.deliveryFee - preTaxDelivery;
+        let cgst = 0, sgst = 0, igst = 0;
+        if (isIntrastate) { cgst = parseFloat((deliveryTax / 2).toFixed(2)); sgst = parseFloat((deliveryTax / 2).toFixed(2)); }
+        else { igst = parseFloat(deliveryTax.toFixed(2)); }
+        invoiceItems.push({
+            description: 'Delivery & Shipping Charges', hsnSac: '996812', quantity: 1,
+            unitPrice: preTaxDelivery, taxableValue: preTaxDelivery, taxRate: 18,
+            cgstRate: isIntrastate ? 9 : 0, cgstAmount: cgst,
+            sgstRate: isIntrastate ? 9 : 0, sgstAmount: sgst,
+            igstRate: isIntrastate ? 0 : 18, igstAmount: igst,
+            taxAmount: cgst + sgst + igst, total: preTaxDelivery + cgst + sgst + igst
+        });
+        totalTaxable += preTaxDelivery; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
+    }
+
+    if (fullOrder.codCharge > 0) {
                         const preTaxCod = parseFloat((fullOrder.codCharge / 1.18).toFixed(2));
                         const codTax = fullOrder.codCharge - preTaxCod;
                         let cgst = 0, sgst = 0, igst = 0;
@@ -796,7 +813,8 @@ router.patch('/:id/status', verifyToken, async (req, res) => {
                         totalTaxable += preTaxCod; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
                     }
 
-                    const grandTotal = parseFloat((totalTaxable + totalCGST + totalSGST + totalIGST).toFixed(2));
+                    const discountAmount = parseFloat(fullOrder.discount || 0);
+    const grandTotal = parseFloat(Math.max(0, totalTaxable + totalCGST + totalSGST + totalIGST - discountAmount).toFixed(2));
                     const amountWords = convertNumberToWords(grandTotal);
                     const addr = fullOrder.addressId;
                     const customerAddress = `${addr?.flatNo ? addr.flatNo + ', ' : ''}${addr?.building ? addr.building + ', ' : ''}${addr?.street || ''}, ${addr?.landmark ? addr.landmark + ', ' : ''}${addr?.city || ''}, ${addr?.state || ''} - ${addr?.pincode || ''}`;
@@ -1095,7 +1113,8 @@ router.post('/:id/regenerate-invoice', verifyToken, async (req, res) => {
             totalTaxable += preTaxCod; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
         }
 
-        const grandTotal = parseFloat((totalTaxable + totalCGST + totalSGST + totalIGST).toFixed(2));
+        const discountAmount = parseFloat(fullOrder.discount || 0);
+    const grandTotal = parseFloat(Math.max(0, totalTaxable + totalCGST + totalSGST + totalIGST - discountAmount).toFixed(2));
         const amountWords = convertNumberToWords(grandTotal);
         const addr = order.addressId;
         const customerAddress = `${addr?.flatNo ? addr.flatNo + ', ' : ''}${addr?.building ? addr.building + ', ' : ''}${addr?.street || ''}, ${addr?.landmark ? addr.landmark + ', ' : ''}${addr?.city || ''}, ${addr?.state || ''} - ${addr?.pincode || ''}`;
@@ -1189,6 +1208,23 @@ async function ensureOrderInvoice(order) {
         });
     }
 
+    if (fullOrder.deliveryFee > 0) {
+        const preTaxDelivery = parseFloat((fullOrder.deliveryFee / 1.18).toFixed(2));
+        const deliveryTax = fullOrder.deliveryFee - preTaxDelivery;
+        let cgst = 0, sgst = 0, igst = 0;
+        if (isIntrastate) { cgst = parseFloat((deliveryTax / 2).toFixed(2)); sgst = parseFloat((deliveryTax / 2).toFixed(2)); }
+        else { igst = parseFloat(deliveryTax.toFixed(2)); }
+        invoiceItems.push({
+            description: 'Delivery & Shipping Charges', hsnSac: '996812', quantity: 1,
+            unitPrice: preTaxDelivery, taxableValue: preTaxDelivery, taxRate: 18,
+            cgstRate: isIntrastate ? 9 : 0, cgstAmount: cgst,
+            sgstRate: isIntrastate ? 9 : 0, sgstAmount: sgst,
+            igstRate: isIntrastate ? 0 : 18, igstAmount: igst,
+            taxAmount: cgst + sgst + igst, total: preTaxDelivery + cgst + sgst + igst
+        });
+        totalTaxable += preTaxDelivery; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
+    }
+
     if (fullOrder.codCharge > 0) {
         const preTaxCod = parseFloat((fullOrder.codCharge / 1.18).toFixed(2));
         const codTax = fullOrder.codCharge - preTaxCod;
@@ -1206,7 +1242,8 @@ async function ensureOrderInvoice(order) {
         totalTaxable += preTaxCod; totalCGST += cgst; totalSGST += sgst; totalIGST += igst;
     }
 
-    const grandTotal = parseFloat((totalTaxable + totalCGST + totalSGST + totalIGST).toFixed(2));
+    const discountAmount = parseFloat(fullOrder.discount || 0);
+    const grandTotal = parseFloat(Math.max(0, totalTaxable + totalCGST + totalSGST + totalIGST - discountAmount).toFixed(2));
     const amountWords = convertNumberToWords(grandTotal);
     const addr = fullOrder.addressId;
     const customerAddress = `${addr?.flatNo ? addr.flatNo + ', ' : ''}${addr?.building ? addr.building + ', ' : ''}${addr?.street || ''}, ${addr?.landmark ? addr.landmark + ', ' : ''}${addr?.city || ''}, ${addr?.state || ''} - ${addr?.pincode || ''}`;
@@ -1234,7 +1271,7 @@ async function ensureOrderInvoice(order) {
         items: invoiceItems,
         subtotal: parseFloat(totalTaxable.toFixed(2)),
         taxAmount: parseFloat((totalCGST + totalSGST + totalIGST).toFixed(2)),
-        discount: 0,
+        discount: discountAmount,
         totalAmount: grandTotal,
         amountInWords: amountWords,
         totalCGST: parseFloat(totalCGST.toFixed(2)),
