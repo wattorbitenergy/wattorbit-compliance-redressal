@@ -1193,7 +1193,7 @@ async function ensureOrderInvoice(order) {
             }
             invoiceItems.push({
                 description: `${m.name} (${m.make})`,
-                hsnSac: '',
+                hsnSac: m.hsnCode || '',
                 quantity: m.quantity,
                 unitPrice: m.sellingPrice,
                 taxableValue, taxRate: rate,
